@@ -204,7 +204,7 @@ public struct MainView: View {
 
     private func badge(for tab: NavigationTab) -> Int {
         switch tab {
-        case .apps: return state.installedApps.count
+        case .apps: return state.filteredApps.count
         case .leftovers: return state.leftoverGroups.count
         case .dragDrop: return 0
         case .drivers: return state.orphanDriverCount

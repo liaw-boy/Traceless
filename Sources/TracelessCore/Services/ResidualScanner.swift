@@ -5,6 +5,10 @@ public actor ResidualScanner {
 
     public init() {}
 
+    static func isAppleApp(_ app: AppInfo) -> Bool {
+        app.isSystemApp || app.bundleIdentifier.lowercased().hasPrefix("com.apple.")
+    }
+
     /// Scans for all residual files and directories associated with the given application.
     /// `installedBundleIds` lets us skip files of a still-installed sibling app
     /// (removing com.google.Chrome must not take com.google.Chrome.canary's data).
@@ -13,11 +17,11 @@ public actor ResidualScanner {
         var visitedURLs: Set<URL> = []
         let appTeamID = CodeSignature.teamID(of: app.url)
         // Apple apps keep user data (Notes, Mail, Photos…) in their containers: never pre-select it.
-        let isAppleApp = app.isSystemApp || app.bundleIdentifier.lowercased().hasPrefix("com.apple.")
+        let isAppleApp = Self.isAppleApp(app)
 
         // Helper to safely add an item
         func addItem(url: URL, category: ResidualCategory, isSelected: Bool = true, isProtected: Bool = false) {
-            // An Apple app's own bundle holds no user data, so it may be pre-selected; its data may not.
+            // An Apple app's bundle may be offered (unchecked, see step 1); its data is never pre-selected.
             // System-wide (/Library) items are never pre-selected: their match rests on names from an
             // untrusted Info.plist, and moving them needs root.
             // Exception: a bundle signed by the same developer team as the app is proven to be its own.
@@ -44,11 +48,11 @@ public actor ResidualScanner {
             items.append(item)
         }
 
-        // 1. App Bundle itself
+        // 1. App Bundle itself. Apple apps outside /System (e.g. Xcode) are removable but never pre-selected.
         addItem(
             url: app.url,
             category: .appBundle,
-            isSelected: !app.isSystemApp,
+            isSelected: !isAppleApp,
             isProtected: app.isSystemApp
         )
 

@@ -84,6 +84,14 @@ final class ResidualScannerTests: XCTestCase {
         }
     }
 
+    func testAppleAppsOutsideSystemAreNotPreselected() {
+        let url = URL(fileURLWithPath: "/Applications/Fictional.app")
+        XCTAssertTrue(ResidualScanner.isAppleApp(AppInfo(name: "Fictional IDE", bundleIdentifier: "com.apple.fictional-ide", url: url, version: "1")))
+        XCTAssertTrue(ResidualScanner.isAppleApp(AppInfo(name: "Sys", bundleIdentifier: "com.example.sys", url: url, version: "1", isSystemApp: true)))
+        XCTAssertFalse(ResidualScanner.isAppleApp(AppInfo(name: "Editor", bundleIdentifier: "com.example.editor", url: url, version: "1")))
+        XCTAssertFalse(ResidualScanner.isAppleApp(AppInfo(name: "Lookalike", bundleIdentifier: "com.applesauce.tool", url: url, version: "1")))
+    }
+
     func testLeftoverScannerDoesNotFlagInstalledApps() async {
         let scanner = AppScanner()
         let apps = await scanner.scanInstalledApplications()
