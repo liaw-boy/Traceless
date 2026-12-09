@@ -10,6 +10,8 @@ public struct UninstallResult: Sendable {
     public let failedItems: [ResidualItem]
     /// A kernel extension was removed; it stays loaded until the Mac restarts.
     public var needsRestart = false
+    /// launchd jobs whose plist was removed but which are still loaded; they stop at the next restart.
+    public var launchdJobsStillLoaded: [String] = []
 
     public init(
         trashedCount: Int,
@@ -87,6 +89,18 @@ public actor Uninstaller {
         let trashDir = PathUtils.homeDirectory.appendingPathComponent(".Trash")
         var needsPrivilege: [ResidualItem] = []
 
+        // Unload launchd jobs before their plist goes, or they keep running until the next restart.
+        // Labels are read now because the plist is about to move.
+        let uid = getuid()
+        let launchdJobs: [URL: String] = Dictionary(itemsToTrash.compactMap { item in
+            guard PathUtils.isSafeToDelete(url: item.url), fileManager.fileExists(atPath: item.url.path) else { return nil }
+            return Self.launchdServiceTarget(plistURL: item.url, uid: uid).map { (item.url, $0) }
+        }, uniquingKeysWith: { first, _ in first })
+        // The user's own gui domain needs no privileges; system/ jobs are booted out in the admin script.
+        for target in launchdJobs.values where target.hasPrefix("gui/") {
+            Self.runLaunchctl(["bootout", target])
+        }
+
         func recordFailure(_ item: ResidualItem) {
             failedCount += 1
             failedItems.append(item)
@@ -147,7 +161,8 @@ public actor Uninstaller {
                 return (item.url, dst)
             }
             let removesAudioDriver = needsPrivilege.contains { $0.category == .audioPlugins }
-            await runPrivileged(Self.privilegedMoveScript(pairs, restartAudio: removesAudioDriver))
+            let bootout = needsPrivilege.compactMap { launchdJobs[$0.url] }.filter { $0.hasPrefix("system/") }
+            await runPrivileged(Self.privilegedMoveScript(pairs, restartAudio: removesAudioDriver, bootout: bootout))
             for item in needsPrivilege {
                 if !fileManager.fileExists(atPath: item.url.path) && !isSymlink(item.url) {
                     trashedCount += 1
@@ -169,6 +184,10 @@ public actor Uninstaller {
         result.needsRestart = itemsToTrash.contains {
             $0.category == .kernelExtensions && !fileManager.fileExists(atPath: $0.url.path)
         }
+        // `launchctl print` exits 0 while the service is still loaded.
+        result.launchdJobsStillLoaded = launchdJobs.filter { url, target in
+            !fileManager.fileExists(atPath: url.path) && Self.runLaunchctl(["print", target]) == 0
+        }.map { $0.value.components(separatedBy: "/").last ?? $0.value }.sorted()
         return result
     }
 
@@ -218,15 +237,49 @@ public actor Uninstaller {
         return candidate
     }
 
+    /// "gui/<uid>/<label>" for LaunchAgents, "system/<label>" for /Library/LaunchDaemons, nil for anything
+    /// else or a label that is not a plain reverse-DNS-style name.
+    static func launchdServiceTarget(plistURL: URL, uid: uid_t, label: String? = nil) -> String? {
+        guard plistURL.pathExtension == "plist" else { return nil }
+        let folder = plistURL.deletingLastPathComponent()
+        let domain: String
+        switch folder.lastPathComponent {
+        case "LaunchAgents": domain = "gui/\(uid)"
+        case "LaunchDaemons" where folder.path == "/Library/LaunchDaemons": domain = "system"
+        default: return nil
+        }
+        let plistLabel = label ?? (NSDictionary(contentsOf: plistURL)?["Label"] as? String)
+        let name = plistLabel ?? plistURL.deletingPathExtension().lastPathComponent
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: ".-_"))
+        guard !name.isEmpty, name.count <= 255, !name.hasPrefix("."), name.unicodeScalars.allSatisfy(allowed.contains) else { return nil }
+        return "\(domain)/\(name)"
+    }
+
+    /// Runs /bin/launchctl with an argument array (no shell) and returns its exit status.
+    @discardableResult
+    static func runLaunchctl(_ arguments: [String]) -> Int32 {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        process.arguments = arguments
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        do { try process.run() } catch { return -1 }
+        process.waitUntilExit()
+        return process.terminationStatus
+    }
+
     /// Builds an AppleScript that moves every pair with root privileges.
     /// Paths are passed through `quoted form of` so the shell never interprets them.
     /// `restartAudio` restarts coreaudiod afterwards so a removed virtual audio device disappears from
     /// the Sound menu immediately (launchd relaunches it within a second).
-    static func privilegedMoveScript(_ pairs: [(URL, URL)], restartAudio: Bool = false) -> String {
+    /// `bootout` service targets (e.g. "system/com.example.helper") are unloaded first; a failed bootout
+    /// does not stop the moves.
+    static func privilegedMoveScript(_ pairs: [(URL, URL)], restartAudio: Bool = false, bootout: [String] = []) -> String {
         func literal(_ s: String) -> String {
             "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
         }
-        var commands = pairs.map { src, dst in
+        var commands = bootout.map { "\"/bin/launchctl bootout \" & quoted form of \(literal($0))" }
+        commands += pairs.map { src, dst in
             "\"/bin/mv -n -h -- \" & quoted form of \(literal(src.path)) & \" \" & quoted form of \(literal(dst.path))"
         }
         if restartAudio {

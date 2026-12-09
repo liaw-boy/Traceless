@@ -457,6 +457,8 @@ public final class AppState: ObservableObject {
         }
         if result.needsRestart && result.trashedCount > 0 {
             notify("\(success)。核心延伸功能要重新開機後才會完全卸載")
+        } else if !result.launchdJobsStillLoaded.isEmpty && result.failedCount == 0 {
+            notify("\(success)。背景程式（\(result.launchdJobsStillLoaded.joined(separator: "、"))）需要重新開機才會停止")
         } else if result.failedCount == 0 && result.trashedCount > 0 {
             notify(success)
         } else if result.trashedCount > 0 {

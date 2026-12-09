@@ -310,3 +310,43 @@ final class SiblingAppTests: XCTestCase {
         XCTAssertFalse(ResidualScanner.belongsToSibling("com.example.browser.canary.plist", bundleId: "com.example.browser.canary", installedBundleIds: installed))
     }
 }
+
+final class LaunchdUnloadTests: XCTestCase {
+    func testServiceTargetByLocation() {
+        let home = PathUtils.homeDirectory.path
+        XCTAssertEqual(Uninstaller.launchdServiceTarget(plistURL: URL(fileURLWithPath: "\(home)/Library/LaunchAgents/com.example.agent.plist"),
+                                                        uid: 501, label: "com.example.agent"), "gui/501/com.example.agent")
+        XCTAssertEqual(Uninstaller.launchdServiceTarget(plistURL: URL(fileURLWithPath: "/Library/LaunchAgents/com.example.a.plist"),
+                                                        uid: 501, label: "com.example.a"), "gui/501/com.example.a")
+        XCTAssertEqual(Uninstaller.launchdServiceTarget(plistURL: URL(fileURLWithPath: "/Library/LaunchDaemons/com.example.d.plist"),
+                                                        uid: 501, label: "com.example.d"), "system/com.example.d")
+        // Not a launchd job definition.
+        XCTAssertNil(Uninstaller.launchdServiceTarget(plistURL: URL(fileURLWithPath: "/Library/PrivilegedHelperTools/com.example.helper"), uid: 501))
+        XCTAssertNil(Uninstaller.launchdServiceTarget(plistURL: URL(fileURLWithPath: "\(home)/Library/Preferences/com.example.plist"), uid: 501))
+    }
+
+    func testServiceTargetRejectsOddLabels() {
+        let url = URL(fileURLWithPath: "/Library/LaunchDaemons/com.example.d.plist")
+        for bad in ["../evil", "a b", "x;rm", "", ".hidden", "a/b"] {
+            XCTAssertNil(Uninstaller.launchdServiceTarget(plistURL: url, uid: 501, label: bad), bad)
+        }
+    }
+
+    func testServiceTargetReadsLabelFromPlist() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("TracelessLaunchd-\(UUID().uuidString)/LaunchAgents")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir.deletingLastPathComponent()) }
+        let plist = dir.appendingPathComponent("file-name.plist")
+        XCTAssertTrue(NSDictionary(dictionary: ["Label": "com.example.real-label"]).write(to: plist, atomically: true))
+        XCTAssertEqual(Uninstaller.launchdServiceTarget(plistURL: plist, uid: 501), "gui/501/com.example.real-label")
+    }
+
+    func testPrivilegedScriptBootsOutBeforeMoving() {
+        let pair = (URL(fileURLWithPath: "/Library/LaunchDaemons/com.example.d.plist"), URL(fileURLWithPath: "/tmp/com.example.d.plist"))
+        let script = Uninstaller.privilegedMoveScript([pair], bootout: ["system/com.example.d"])
+        let bootout = try! XCTUnwrap(script.range(of: "/bin/launchctl bootout \" & quoted form of \"system/com.example.d\""))
+        let move = try! XCTUnwrap(script.range(of: "/bin/mv"))
+        XCTAssertLessThan(bootout.lowerBound, move.lowerBound)
+        XCTAssertFalse(Uninstaller.privilegedMoveScript([pair]).contains("launchctl"))
+    }
+}
