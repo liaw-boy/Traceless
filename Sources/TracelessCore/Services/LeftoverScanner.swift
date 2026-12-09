@@ -144,6 +144,11 @@ public actor LeftoverScanner {
 
     /// Scans for residual files of apps that are no longer installed on the system.
     public func scanLeftovers(installedApps: [AppInfo]) async -> [LeftoverAppGroup] {
+        await scanLeftovers(installedApps: installedApps, library: PathUtils.userLibrary, isDeletable: PathUtils.isSafeToDelete(url:))
+    }
+
+    /// `library` and `isDeletable` are injectable so tests can scan a fictional folder tree.
+    func scanLeftovers(installedApps: [AppInfo], library userLib: URL, isDeletable: (URL) -> Bool) async -> [LeftoverAppGroup] {
         var installedIDs = Set<String>()
         var installedNames = Set<String>()
         var normalizedInstalledNames = Set<String>()
@@ -173,10 +178,9 @@ public actor LeftoverScanner {
         }
 
         var candidateGroups: [String: (name: String, items: [ResidualItem])] = [:]
-        let userLib = PathUtils.userLibrary
 
         func registerOrphan(groupKey: String, displayName: String, url: URL, category: ResidualCategory) {
-            guard PathUtils.isSafeToDelete(url: url) else { return }
+            guard isDeletable(url) else { return }
             let size = PathUtils.fastSize(of: url)
             guard size > 0 else { return }
 
@@ -222,10 +226,9 @@ public actor LeftoverScanner {
 
                 // If it is a vendor directory, inspect child directories
                 if knownVendorDirectories.contains(nameLower) {
-                    // Some "vendor" folders are really one app's own data (Electron apps): if that app
-                    // is installed, leave the whole folder alone.
-                    let vendorToken = sanitizeToken(nameLower)
-                    if normalizedInstalledNames.contains(vendorToken) || installedNames.contains(nameLower) { continue }
+                    // Shared components (e.g. Adobe CameraRaw used by Lightroom) and Electron apps' own data
+                    // live here: while any app from this vendor is installed, leave the whole folder alone.
+                    if Self.vendorHasInstalledApp(vendorFolder: name, installedIDs: installedIDs, normalizedNames: normalizedInstalledNames) { continue }
                     if let subItems = try? fileManager.contentsOfDirectory(at: url, includingPropertiesForKeys: nil) {
                         for subURL in subItems {
                             let subName = subURL.lastPathComponent
@@ -312,7 +315,33 @@ public actor LeftoverScanner {
     }
 
     private func sanitizeToken(_ str: String) -> String {
+        Self.token(str)
+    }
+
+    static func token(_ str: some StringProtocol) -> String {
         str.lowercased().filter { $0.isLetter || $0.isNumber }
+    }
+
+    /// Second-level names shared by unrelated developers, so a common ID prefix says nothing about ownership.
+    static let sharedIDHosts: Set<String> = ["github", "gitlab", "googlecode", "sourceforge", "electron", "example"]
+
+    /// "com.adobe.dunamis" -> "com.adobe"; nil when the prefix cannot identify a vendor.
+    static func vendorPrefix(ofBundleID id: String) -> String? {
+        let parts = id.lowercased().split(separator: ".")
+        guard parts.count >= 3, !sharedIDHosts.contains(String(parts[1])) else { return nil }
+        return "\(parts[0]).\(parts[1])"
+    }
+
+    /// True when an installed app comes from the vendor that owns `vendorFolder` (e.g. "Adobe" and com.adobe.*
+    /// or "Adobe Lightroom Classic"), so the folder may hold components that app still uses.
+    static func vendorHasInstalledApp(vendorFolder: String, installedIDs: Set<String>, normalizedNames: Set<String>) -> Bool {
+        let vendor = token(vendorFolder)
+        guard !vendor.isEmpty else { return false }
+        if normalizedNames.contains(where: { $0.contains(vendor) }) { return true }
+        return installedIDs.contains { id in
+            let parts = id.split(separator: ".")
+            return parts.count >= 2 && token(parts[1]) == vendor
+        }
     }
 
     private func isReverseDNS(_ str: String) -> Bool {
@@ -381,8 +410,11 @@ public actor LeftoverScanner {
                 return false
             }
 
+            // Same vendor prefix as an installed app: likely a shared component (e.g. com.adobe.dunamis).
+            let vendor = Self.vendorPrefix(ofBundleID: lower)
             let matchesPrefix = installedIDs.contains { id in
                 id == lower || id.hasPrefix(lower + ".") || lower.hasPrefix(id + ".")
+                    || (vendor != nil && Self.vendorPrefix(ofBundleID: id) == vendor)
             }
             if matchesPrefix { return false }
         }
