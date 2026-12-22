@@ -14,8 +14,6 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
-        with:
-          fetch-depth: 0   # bundle.sh uses the commit count as build number
       - name: Toolchain
         run: swift --version
       - name: Build (release)
