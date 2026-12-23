@@ -112,7 +112,15 @@ public actor Uninstaller {
             }
         }
 
-        for item in itemsToTrash {
+        // The user's own gui domain needs no privileges; system/ jobs are booted out in the admin script.
+        // Only after the plist moved: a cancelled password prompt must not leave a kept agent stopped.
+        func stopAgentIfRemoved(_ item: ResidualItem) {
+            guard let target = jobsToUnload[item.url], target.hasPrefix("gui/"),
+                  !Self.exists(item.url) else { return }
+            Self.runLaunchctl(["bootout", target])
+        }
+
+        for item in Self.agentsFirst(itemsToTrash, jobs: jobsToUnload) {
             guard PathUtils.isSafeToDelete(url: item.url) else {
                 failedCount += 1
                 errors.append("路徑受到系統保護，已略過：\(item.path)")
@@ -121,10 +129,11 @@ public actor Uninstaller {
             }
 
             // Already gone (e.g. removed together with its parent folder): nothing to do.
-            guard fileManager.fileExists(atPath: item.url.path) || isSymlink(item.url) else {
+            guard Self.exists(item.url) else {
                 continue
             }
 
+            defer { stopAgentIfRemoved(item) }
             do {
                 // Tier 1: official Trash API (supports "Put Back" in Finder).
                 try fileManager.trashItem(at: item.url, resultingItemURL: nil)
@@ -164,19 +173,14 @@ public actor Uninstaller {
             let removesAudioDriver = needsPrivilege.contains { $0.category == .audioPlugins }
             await runPrivileged(Self.privilegedMoveScript(moves, restartAudio: removesAudioDriver))
             for item in needsPrivilege {
-                if !fileManager.fileExists(atPath: item.url.path) && !isSymlink(item.url) {
+                if !Self.exists(item.url) {
                     trashedCount += 1
                     freedBytes += item.size
+                    stopAgentIfRemoved(item)
                 } else {
                     recordFailure(item)
                 }
             }
-        }
-
-        // The user's own gui domain needs no privileges; system/ jobs were booted out in the admin script.
-        // Only after the move: a cancelled password prompt must not leave a kept agent stopped.
-        for (url, target) in jobsToUnload where target.hasPrefix("gui/") && !fileManager.fileExists(atPath: url.path) {
-            Self.runLaunchctl(["bootout", target])
         }
 
         var result = UninstallResult(
@@ -188,18 +192,32 @@ public actor Uninstaller {
             failedItems: failedItems
         )
         result.needsRestart = itemsToTrash.contains {
-            $0.category == .kernelExtensions && !fileManager.fileExists(atPath: $0.url.path)
+            $0.category == .kernelExtensions && !Self.exists($0.url)
         }
         // `launchctl print` exits 0 while the service is still loaded.
         result.launchdJobsStillLoaded = launchdJobs.filter { url, job in
-            !fileManager.fileExists(atPath: url.path) && Self.runLaunchctl(["print", job.target]).status == 0
+            !Self.exists(url) && Self.runLaunchctl(["print", job.target]).status == 0
         }.map { $0.value.target.components(separatedBy: "/").last ?? $0.value.target }.sorted()
         return result
     }
 
-    private func isSymlink(_ url: URL) -> Bool {
-        (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink == true
+    /// Plists of running agents go first, so an agent is stopped before its data is moved and cannot write
+    /// it back.
+    /// shortcut: an agent in /Library/LaunchAgents is stopped after the password prompt, when data in the
+    /// home folder is already in the Trash; split the move into two passes if that turns out to matter.
+    static func agentsFirst(_ items: [ResidualItem], jobs: [URL: String]) -> [ResidualItem] {
+        func isAgent(_ item: ResidualItem) -> Bool { jobs[item.url]?.hasPrefix("gui/") == true }
+        return items.filter(isAgent) + items.filter { !isAgent($0) }
     }
+
+    /// lstat, not `fileExists` (which follows links, so a kept dangling link looks removed) and not
+    /// `resourceValues` (which URL caches, so a removed link still looks present).
+    private static func fileType(_ url: URL) -> mode_t? {
+        var st = stat()
+        return lstat(url.path, &st) == 0 ? st.st_mode & S_IFMT : nil
+    }
+
+    static func exists(_ url: URL) -> Bool { fileType(url) != nil }
 
     /// Root may only move an item if no ancestor folder could be swapped for a symlink by a non-admin
     /// process between our check and the move: every ancestor must be a real directory owned by root
@@ -273,20 +291,31 @@ public actor Uninstaller {
 
     /// The loaded job that came from this very plist, or nil. A label alone proves nothing: any plist can
     /// carry the label of another product's job, so launchd must report this file as the job's origin.
-    static func loadedJob(plistURL: URL, uid: uid_t) -> LaunchdJob? {
+    static func loadedJob(plistURL: URL, uid: uid_t, launchdFolders: [URL] = launchdFolders) -> LaunchdJob? {
         guard let target = launchdServiceTarget(plistURL: plistURL, uid: uid) else { return nil }
         let result = runLaunchctl(["print", target])
-        return result.status == 0 ? job(target: target, printOutput: result.output, plistURL: plistURL) : nil
+        return result.status == 0 ? job(target: target, printOutput: result.output, plistURL: plistURL, launchdFolders: launchdFolders) : nil
     }
 
+    /// The only folders launchd scans; one of the same name inside an app bundle does not count.
+    static let launchdFolders = [
+        PathUtils.homeDirectory.appendingPathComponent("Library/LaunchAgents"),
+        URL(fileURLWithPath: "/Library/LaunchAgents"),
+        URL(fileURLWithPath: "/Library/LaunchDaemons")
+    ]
+
     /// Reads the job's own `path` and `program` (indented by exactly one tab) from `launchctl print` output.
-    static func job(target: String, printOutput: String, plistURL: URL) -> LaunchdJob? {
+    static func job(target: String, printOutput: String, plistURL: URL, launchdFolders: [URL] = launchdFolders) -> LaunchdJob? {
         func value(_ key: String) -> String? {
             printOutput.components(separatedBy: "\n").first { $0.hasPrefix("\t\(key) = ") }
                 .map { String($0.dropFirst(key.count + 4)) }
         }
-        guard let path = value("path"),
-              URL(fileURLWithPath: path).resolvingSymlinksInPath() == plistURL.resolvingSymlinksInPath() else { return nil }
+        let real = plistURL.resolvingSymlinksInPath()
+        guard let path = value("path"), URL(fileURLWithPath: path).resolvingSymlinksInPath() == real else { return nil }
+        // launchd reports the real file even for a job loaded through a link. When that file is itself in a
+        // launchd folder, trashing the link leaves the job's own plist in place, so it must keep running.
+        let folder = real.deletingLastPathComponent().path
+        if fileType(plistURL) == S_IFLNK, launchdFolders.contains(where: { $0.resolvingSymlinksInPath().path == folder }) { return nil }
         return LaunchdJob(target: target, program: value("program"))
     }
 
@@ -318,7 +347,7 @@ public actor Uninstaller {
         var commands = moves.map { src, dst, job in
             "\"/bin/mv -n -h -- \" & quoted form of \(literal(src.path)) & \" \" & quoted form of \(literal(dst.path))"
                 // `mv -n` exits 0 even when it moves nothing, so look at the file itself.
-                + (job.map { " & \" ; [ -e \" & quoted form of \(literal(src.path)) & \" ] || /bin/launchctl bootout \" & quoted form of \(literal($0))" } ?? "")
+                + (job.map { " & \" ; [ -e \" & quoted form of \(literal(src.path)) & \" ] || [ -L \" & quoted form of \(literal(src.path)) & \" ] || /bin/launchctl bootout \" & quoted form of \(literal($0))" } ?? "")
         }
         if restartAudio {
             commands.append("\"/usr/bin/killall coreaudiod\"")

@@ -372,6 +372,36 @@ final class LaunchdUnloadTests: XCTestCase {
         XCTAssertFalse(Uninstaller.privilegedMoveScript([(moves[0].0, moves[0].1, nil)]).contains("launchctl"))
     }
 
+    /// A link in LaunchAgents to a plist kept elsewhere is what makes launchd load it: removing it stops the job.
+    func testLinkToPlistOutsideLaunchdFoldersSelectsItsJob() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("TracelessLink-\(UUID().uuidString)")
+        // An app bundle may hold a folder of the same name; launchd does not scan it.
+        let dir = root.appendingPathComponent("LaunchAgents")
+        let support = root.appendingPathComponent("Foo.app/Contents/Library/LaunchAgents")
+        for folder in [dir, support] { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) }
+        defer { try? FileManager.default.removeItem(at: root) }
+        let real = support.appendingPathComponent("a.plist"), link = dir.appendingPathComponent("a.plist")
+        XCTAssertTrue(FileManager.default.createFile(atPath: real.path, contents: Data()))
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: real)
+        XCTAssertNotNil(Uninstaller.job(target: "gui/501/a", printOutput: "a = {\n\tpath = \(real.path)\n}\n", plistURL: link, launchdFolders: [dir]))
+    }
+
+    func testExistsSeesTheLinkItselfAndNotACachedAnswer() throws {
+        let link = FileManager.default.temporaryDirectory.appendingPathComponent("TracelessDangling-\(UUID().uuidString)")
+        try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: "/nonexistent-target")
+        XCTAssertTrue(Uninstaller.exists(link))
+        XCTAssertEqual(unlink(link.path), 0)
+        XCTAssertFalse(Uninstaller.exists(link))
+    }
+
+    func testAgentsAreHandledBeforeTheirData() {
+        let items = ["/a/data", "/a/agent.plist", "/a/daemon.plist", "/a/cache"].map {
+            ResidualItem(url: URL(fileURLWithPath: $0), category: .applicationSupport)
+        }
+        let ordered = Uninstaller.agentsFirst(items, jobs: [items[1].url: "gui/501/x", items[2].url: "system/y"])
+        XCTAssertEqual(ordered.map(\.url.path), ["/a/agent.plist", "/a/data", "/a/daemon.plist", "/a/cache"])
+    }
+
     func testJobMustComeFromThisPlist() {
         let plist = URL(fileURLWithPath: "/Library/LaunchAgents/com.example.a.plist")
         func output(_ path: String) -> String {
@@ -403,6 +433,10 @@ final class LaunchdUnloadTests: XCTestCase {
         defer { Uninstaller.runLaunchctl(["bootout", target]) }
 
         XCTAssertNil(Uninstaller.loadedJob(plistURL: impostor, uid: getuid()))
+        // Trashing a link leaves the job's own plist in LaunchAgents.
+        let link = dir.appendingPathComponent("link.plist")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: real)
+        XCTAssertNil(Uninstaller.loadedJob(plistURL: link, uid: getuid(), launchdFolders: [dir]))
         XCTAssertEqual(Uninstaller.loadedJob(plistURL: real, uid: getuid()), .init(target: target, program: "/bin/sleep"))
 
         // Unloading by label still works once the plist has moved away.
