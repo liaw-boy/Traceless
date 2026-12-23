@@ -89,17 +89,17 @@ public actor Uninstaller {
         let trashDir = PathUtils.homeDirectory.appendingPathComponent(".Trash")
         var needsPrivilege: [ResidualItem] = []
 
-        // Unload launchd jobs before their plist goes, or they keep running until the next restart.
-        // Labels are read now because the plist is about to move.
+        // Find the launchd jobs loaded from these plists while the files are still in place. They are unloaded
+        // once their plist is gone, or they would keep running until the next restart.
         let uid = getuid()
-        let launchdJobs: [URL: String] = Dictionary(itemsToTrash.compactMap { item in
+        let launchdJobs: [URL: LaunchdJob] = Dictionary(itemsToTrash.compactMap { item in
             guard PathUtils.isSafeToDelete(url: item.url), fileManager.fileExists(atPath: item.url.path) else { return nil }
-            return Self.launchdServiceTarget(plistURL: item.url, uid: uid).map { (item.url, $0) }
+            return Self.loadedJob(plistURL: item.url, uid: uid).map { (item.url, $0) }
         }, uniquingKeysWith: { first, _ in first })
-        // The user's own gui domain needs no privileges; system/ jobs are booted out in the admin script.
-        for target in launchdJobs.values where target.hasPrefix("gui/") {
-            Self.runLaunchctl(["bootout", target])
-        }
+        // Never force-quit: a job that is an open app's own process is left for the "needs restart" message.
+        let openApps = NSWorkspace.shared.runningApplications
+            .filter { $0.activationPolicy == .regular }.compactMap { $0.bundleURL?.path }
+        let jobsToUnload = launchdJobs.filter { !$0.value.runsInside(appPaths: openApps) }.mapValues(\.target)
 
         func recordFailure(_ item: ResidualItem) {
             failedCount += 1
@@ -155,14 +155,14 @@ public actor Uninstaller {
         }
         if !needsPrivilege.isEmpty {
             var reserved = Set<String>()
-            let pairs = needsPrivilege.map { item -> (URL, URL) in
+            let moves = needsPrivilege.map { item -> (URL, URL, String?) in
                 let dst = Self.uniqueTrashURL(for: item.url, in: trashDir, reserved: reserved)
                 reserved.insert(dst.path)
-                return (item.url, dst)
+                let job = jobsToUnload[item.url].flatMap { $0.hasPrefix("system/") ? $0 : nil }
+                return (item.url, dst, job)
             }
             let removesAudioDriver = needsPrivilege.contains { $0.category == .audioPlugins }
-            let bootout = needsPrivilege.compactMap { launchdJobs[$0.url] }.filter { $0.hasPrefix("system/") }
-            await runPrivileged(Self.privilegedMoveScript(pairs, restartAudio: removesAudioDriver, bootout: bootout))
+            await runPrivileged(Self.privilegedMoveScript(moves, restartAudio: removesAudioDriver))
             for item in needsPrivilege {
                 if !fileManager.fileExists(atPath: item.url.path) && !isSymlink(item.url) {
                     trashedCount += 1
@@ -171,6 +171,12 @@ public actor Uninstaller {
                     recordFailure(item)
                 }
             }
+        }
+
+        // The user's own gui domain needs no privileges; system/ jobs were booted out in the admin script.
+        // Only after the move: a cancelled password prompt must not leave a kept agent stopped.
+        for (url, target) in jobsToUnload where target.hasPrefix("gui/") && !fileManager.fileExists(atPath: url.path) {
+            Self.runLaunchctl(["bootout", target])
         }
 
         var result = UninstallResult(
@@ -185,9 +191,9 @@ public actor Uninstaller {
             $0.category == .kernelExtensions && !fileManager.fileExists(atPath: $0.url.path)
         }
         // `launchctl print` exits 0 while the service is still loaded.
-        result.launchdJobsStillLoaded = launchdJobs.filter { url, target in
-            !fileManager.fileExists(atPath: url.path) && Self.runLaunchctl(["print", target]) == 0
-        }.map { $0.value.components(separatedBy: "/").last ?? $0.value }.sorted()
+        result.launchdJobsStillLoaded = launchdJobs.filter { url, job in
+            !fileManager.fileExists(atPath: url.path) && Self.runLaunchctl(["print", job.target]).status == 0
+        }.map { $0.value.target.components(separatedBy: "/").last ?? $0.value.target }.sorted()
         return result
     }
 
@@ -251,36 +257,68 @@ public actor Uninstaller {
         let plistLabel = label ?? (NSDictionary(contentsOf: plistURL)?["Label"] as? String)
         let name = plistLabel ?? plistURL.deletingPathExtension().lastPathComponent
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: ".-_"))
-        guard !name.isEmpty, name.count <= 255, !name.hasPrefix("."), name.unicodeScalars.allSatisfy(allowed.contains) else { return nil }
+        guard !name.isEmpty, name.count <= 255, !name.hasPrefix("."), !name.lowercased().hasPrefix("com.apple."), name.unicodeScalars.allSatisfy(allowed.contains) else { return nil }
         return "\(domain)/\(name)"
     }
 
-    /// Runs /bin/launchctl with an argument array (no shell) and returns its exit status.
+    struct LaunchdJob: Equatable {
+        let target: String
+        let program: String?
+
+        func runsInside(appPaths: [String]) -> Bool {
+            guard let program else { return false }
+            return appPaths.contains { program.hasPrefix($0 + "/") }
+        }
+    }
+
+    /// The loaded job that came from this very plist, or nil. A label alone proves nothing: any plist can
+    /// carry the label of another product's job, so launchd must report this file as the job's origin.
+    static func loadedJob(plistURL: URL, uid: uid_t) -> LaunchdJob? {
+        guard let target = launchdServiceTarget(plistURL: plistURL, uid: uid) else { return nil }
+        let result = runLaunchctl(["print", target])
+        return result.status == 0 ? job(target: target, printOutput: result.output, plistURL: plistURL) : nil
+    }
+
+    /// Reads the job's own `path` and `program` (indented by exactly one tab) from `launchctl print` output.
+    static func job(target: String, printOutput: String, plistURL: URL) -> LaunchdJob? {
+        func value(_ key: String) -> String? {
+            printOutput.components(separatedBy: "\n").first { $0.hasPrefix("\t\(key) = ") }
+                .map { String($0.dropFirst(key.count + 4)) }
+        }
+        guard let path = value("path"),
+              URL(fileURLWithPath: path).resolvingSymlinksInPath() == plistURL.resolvingSymlinksInPath() else { return nil }
+        return LaunchdJob(target: target, program: value("program"))
+    }
+
+    /// Runs /bin/launchctl with an argument array (no shell).
     @discardableResult
-    static func runLaunchctl(_ arguments: [String]) -> Int32 {
+    static func runLaunchctl(_ arguments: [String]) -> (status: Int32, output: String) {
         let process = Process()
+        let pipe = Pipe()
         process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
         process.arguments = arguments
-        process.standardOutput = FileHandle.nullDevice
+        process.standardOutput = pipe
         process.standardError = FileHandle.nullDevice
-        do { try process.run() } catch { return -1 }
+        do { try process.run() } catch { return (-1, "") }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
-        return process.terminationStatus
+        return (process.terminationStatus, String(decoding: data, as: UTF8.self))
     }
 
     /// Builds an AppleScript that moves every pair with root privileges.
     /// Paths are passed through `quoted form of` so the shell never interprets them.
     /// `restartAudio` restarts coreaudiod afterwards so a removed virtual audio device disappears from
     /// the Sound menu immediately (launchd relaunches it within a second).
-    /// `bootout` service targets (e.g. "system/com.example.helper") are unloaded first; a failed bootout
-    /// does not stop the moves.
-    static func privilegedMoveScript(_ pairs: [(URL, URL)], restartAudio: Bool = false, bootout: [String] = []) -> String {
+    /// `job` (e.g. "system/com.example.helper") is unloaded only when its plist was moved; a failed bootout
+    /// does not stop the other moves.
+    static func privilegedMoveScript(_ moves: [(src: URL, dst: URL, job: String?)], restartAudio: Bool = false) -> String {
         func literal(_ s: String) -> String {
             "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
         }
-        var commands = bootout.map { "\"/bin/launchctl bootout \" & quoted form of \(literal($0))" }
-        commands += pairs.map { src, dst in
+        var commands = moves.map { src, dst, job in
             "\"/bin/mv -n -h -- \" & quoted form of \(literal(src.path)) & \" \" & quoted form of \(literal(dst.path))"
+                // `mv -n` exits 0 even when it moves nothing, so look at the file itself.
+                + (job.map { " & \" ; [ -e \" & quoted form of \(literal(src.path)) & \" ] || /bin/launchctl bootout \" & quoted form of \(literal($0))" } ?? "")
         }
         if restartAudio {
             commands.append("\"/usr/bin/killall coreaudiod\"")

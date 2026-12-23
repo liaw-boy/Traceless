@@ -39,7 +39,7 @@ final class SafetyRulesTests: XCTestCase {
             pairs.append((src, trash.appendingPathComponent(name)))
         }
 
-        let script = Uninstaller.privilegedMoveScript(pairs)
+        let script = Uninstaller.privilegedMoveScript(pairs.map { ($0.0, $0.1, nil) })
         XCTAssertTrue(script.hasSuffix(" with administrator privileges"))
         let unprivileged = String(script.dropLast(" with administrator privileges".count))
 
@@ -231,7 +231,7 @@ final class AudioDriverTests: XCTestCase {
     }
 
     func testPrivilegedScriptRestartsAudioOnlyWhenAsked() {
-        let pair = (URL(fileURLWithPath: "/Library/Audio/Plug-Ins/HAL/Example.driver"), URL(fileURLWithPath: "/tmp/Example.driver"))
+        let pair = (URL(fileURLWithPath: "/Library/Audio/Plug-Ins/HAL/Example.driver"), URL(fileURLWithPath: "/tmp/Example.driver"), nil as String?)
         XCTAssertTrue(Uninstaller.privilegedMoveScript([pair], restartAudio: true).contains("killall coreaudiod"))
         XCTAssertFalse(Uninstaller.privilegedMoveScript([pair]).contains("killall"))
     }
@@ -327,7 +327,7 @@ final class LaunchdUnloadTests: XCTestCase {
 
     func testServiceTargetRejectsOddLabels() {
         let url = URL(fileURLWithPath: "/Library/LaunchDaemons/com.example.d.plist")
-        for bad in ["../evil", "a b", "x;rm", "", ".hidden", "a/b"] {
+        for bad in ["../evil", "a b", "x;rm", "", ".hidden", "a/b", "com.apple.Finder", "COM.apple.Finder"] {
             XCTAssertNil(Uninstaller.launchdServiceTarget(plistURL: url, uid: 501, label: bad), bad)
         }
     }
@@ -341,12 +341,73 @@ final class LaunchdUnloadTests: XCTestCase {
         XCTAssertEqual(Uninstaller.launchdServiceTarget(plistURL: plist, uid: 501), "gui/501/com.example.real-label")
     }
 
-    func testPrivilegedScriptBootsOutBeforeMoving() {
-        let pair = (URL(fileURLWithPath: "/Library/LaunchDaemons/com.example.d.plist"), URL(fileURLWithPath: "/tmp/com.example.d.plist"))
-        let script = Uninstaller.privilegedMoveScript([pair], bootout: ["system/com.example.d"])
-        let bootout = try! XCTUnwrap(script.range(of: "/bin/launchctl bootout \" & quoted form of \"system/com.example.d\""))
-        let move = try! XCTUnwrap(script.range(of: "/bin/mv"))
-        XCTAssertLessThan(bootout.lowerBound, move.lowerBound)
-        XCTAssertFalse(Uninstaller.privilegedMoveScript([pair]).contains("launchctl"))
+    /// Runs the generated shell text without privileges, with `launchctl bootout` replaced by `echo`.
+    func testPrivilegedScriptBootsOutOnlyWhatWasReallyMoved() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("Traceless it's $(x) \(UUID().uuidString)")
+        let trash = root.appendingPathComponent("trash")
+        try FileManager.default.createDirectory(at: trash, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let moves = ["moved", "kept"].map { name -> (URL, URL, String?) in
+            let src = root.appendingPathComponent("\(name).plist")
+            FileManager.default.createFile(atPath: src.path, contents: Data("x".utf8))
+            return (src, trash.appendingPathComponent("\(name).plist"), "system/com.example.\(name)")
+        }
+        // A file with this name reached the Trash first: `mv -n` moves nothing.
+        FileManager.default.createFile(atPath: moves[1].1.path, contents: Data("other".utf8))
+
+        let script = Uninstaller.privilegedMoveScript(moves)
+        XCTAssertTrue(script.contains("/bin/launchctl bootout"))
+        let harmless = script.replacingOccurrences(of: "/bin/launchctl bootout", with: "/bin/echo")
+            .replacingOccurrences(of: " with administrator privileges", with: "")
+        guard !harmless.contains("launchctl"), !harmless.contains("administrator") else { return XCTFail("unsafe script") }
+        let process = Process(), pipe = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        process.arguments = ["-e", harmless]
+        process.standardOutput = pipe
+        try process.run()
+        let output = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        process.waitUntilExit()
+        XCTAssertEqual(output.trimmingCharacters(in: .whitespacesAndNewlines), "system/com.example.moved")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: moves[1].0.path))
+        XCTAssertFalse(Uninstaller.privilegedMoveScript([(moves[0].0, moves[0].1, nil)]).contains("launchctl"))
+    }
+
+    func testJobMustComeFromThisPlist() {
+        let plist = URL(fileURLWithPath: "/Library/LaunchAgents/com.example.a.plist")
+        func output(_ path: String) -> String {
+            "gui/501/com.example.a = {\n\tactive count = 1\n\tpath = \(path)\n\tprogram = /Applications/Example.app/Contents/MacOS/Example\n\tendpoints = {\n\t\tpath = \(plist.path)\n\t}\n}\n"
+        }
+        let own = Uninstaller.job(target: "gui/501/com.example.a", printOutput: output(plist.path), plistURL: plist)
+        XCTAssertEqual(own?.target, "gui/501/com.example.a")
+        XCTAssertEqual(own?.runsInside(appPaths: ["/Applications/Example.app"]), true)
+        XCTAssertEqual(own?.runsInside(appPaths: ["/Applications/Exam"]), false)
+        XCTAssertNil(Uninstaller.job(target: "gui/501/com.example.a", printOutput: output("/Library/LaunchAgents/com.other.plist"), plistURL: plist))
+        XCTAssertNil(Uninstaller.job(target: "gui/501/com.example.a", printOutput: "", plistURL: plist))
+    }
+
+    /// Real launchd: a second plist that carries the label of a running job must not select that job.
+    func testPlistWithSomeoneElsesLabelDoesNotSelectTheRunningJob() throws {
+        let label = "com.example.traceless-test-\(UUID().uuidString)"
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(label)
+        let dir = root.appendingPathComponent("LaunchAgents")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let job = NSDictionary(dictionary: ["Label": label, "ProgramArguments": ["/bin/sleep", "60"], "RunAtLoad": true])
+        let real = dir.appendingPathComponent("real.plist"), impostor = dir.appendingPathComponent("impostor.plist")
+        XCTAssertTrue(job.write(to: real, atomically: true) && job.write(to: impostor, atomically: true))
+
+        let target = "gui/\(getuid())/\(label)"
+        guard Uninstaller.runLaunchctl(["bootstrap", "gui/\(getuid())", real.path]).status == 0 else {
+            throw XCTSkip("no gui launchd domain here")
+        }
+        defer { Uninstaller.runLaunchctl(["bootout", target]) }
+
+        XCTAssertNil(Uninstaller.loadedJob(plistURL: impostor, uid: getuid()))
+        XCTAssertEqual(Uninstaller.loadedJob(plistURL: real, uid: getuid()), .init(target: target, program: "/bin/sleep"))
+
+        // Unloading by label still works once the plist has moved away.
+        try FileManager.default.removeItem(at: real)
+        XCTAssertEqual(Uninstaller.runLaunchctl(["bootout", target]).status, 0)
+        XCTAssertNotEqual(Uninstaller.runLaunchctl(["print", target]).status, 0)
     }
 }
