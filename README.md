@@ -2,7 +2,24 @@
 
 移除 macOS 應用程式不留痕跡：除了 `.app` 本體，也一併找出它留在系統裡的偏好設定、快取、容器、背景項目等檔案。所有東西都移到垃圾桶，清空前都能從 Finder 還原。
 
+*Traceless removes Mac apps along with the drivers, background services and files they leave behind. Everything goes to the Trash. The interface is in Traditional Chinese.*
+
 需求：macOS 14 以上。
+
+## 安裝
+
+1. 到 [Releases](https://github.com/liaw-boy/Traceless/releases/latest) 下載 `Traceless.dmg`，打開後把 Traceless 拖進「應用程式」。
+2. 第一次開啟會被 macOS 擋下，因為這個 App 沒有經過 Apple 公證：
+   - **macOS 15 以上**：先按「完成」，再到「系統設定 › 隱私權與安全性」最下方按「仍要打開」。
+   - **macOS 14**：在 App 上按右鍵 ›「打開」，再按一次「打開」。
+
+   也可以在終端機移除下載隔離標記，只對這一個 App 生效：
+   ```bash
+   xattr -dr com.apple.quarantine /Applications/Traceless.app
+   ```
+3. 授權「完全取用磁碟」：「系統設定 › 隱私權與安全性 › 完全取用磁碟」按 + 加入 Traceless 並打開。沒有這個權限也能用，只是沙盒容器（`~/Library/Containers`）無法移除。
+
+之後的新版本可以在 App 內更新：「Traceless › 檢查更新…」。
 
 ## 功能
 
@@ -21,34 +38,25 @@
 - 系統資料夾內的檔案需要管理者權限時，整批只詢問一次密碼，路徑以 AppleScript `quoted form of` 傳遞，不會被 shell 解譯。
 - 沙盒容器需要「完全取用磁碟」權限；App 會在需要時引導開啟。
 
-## 建置
+### 為什麼可以放心授權
+
+- 原始碼都在這個 repo；唯一的連網是向 GitHub 檢查更新，不會傳送你的資料。
+- 只會「移到垃圾桶」，不會永久刪除；每一個路徑都先經過 `isSafeToDelete` 白名單檢查（見上方安全設計與 `Tests/`）。
+- 管理者密碼只在要移動 `/Applications`、`/Library` 內 root 擁有的檔案時才會詢問，由 macOS 原生對話框處理，Traceless 拿不到密碼。
+
+> **更新後需要再授權一次。** ad-hoc 簽章每次重新建置（包含自動更新後）都會改變，macOS 會把新版當成不同的 App。自行建置時若要避免，可用固定的簽章身分（Apple Developer ID，或鑰匙圈中自建的程式碼簽署憑證）執行 `SIGN_IDENTITY="憑證名稱" ./bundle.sh`。
+
+## 開發
 
 ```bash
 swift build          # 開發版
-swift run Traceless     # 直接執行
+swift run Traceless  # 直接執行
 swift test           # 單元測試
 ./bundle.sh          # 產生 Traceless.app 與 Traceless.dmg（ad-hoc 簽章）
 ```
 
 版本號在 `VERSION`，build 號由版本號推算（1.1.0 → 10100）。變更記錄見 `CHANGELOG.md`。
 
-## 安裝與授權
+## 授權
 
-1. 到 [Releases](https://github.com/liaw-boy/Traceless/releases/latest) 下載 `Traceless.dmg`，打開後把 Traceless 拖進「應用程式」。之後的新版本可以在 App 內「Traceless › 檢查更新…」直接更新。
-2. 第一次開啟：這是 ad-hoc 簽章、未經 Apple 公證，macOS 會擋下並說「無法驗證開發者」。先按「完成」，再到「系統設定 › 隱私權與安全性」最下方按「仍要打開」（macOS 15 起右鍵 › 打開已無法略過）。
-   也可以在終端機移除下載隔離標記，只對這一個 App 生效：
-   ```bash
-   xattr -dr com.apple.quarantine /Applications/Traceless.app
-   ```
-3. 授權「完全取用磁碟」：「系統設定 › 隱私權與安全性 › 完全取用磁碟」按 + 加入 Traceless 並打開。沒有這個權限也能用，只是沙盒容器（`~/Library/Containers`）無法移除。
-
-為什麼可以放心授權：
-- 原始碼都在這個 repo；唯一的連網是向 GitHub 檢查更新，不會傳送你的資料。
-- 只會「移到垃圾桶」，不會永久刪除；每一個路徑都先經過 `isSafeToDelete` 白名單檢查（見上方安全設計與 `Tests/`）。
-- 管理者密碼只在要移動 `/Applications`、`/Library` 內 root 擁有的檔案時才會詢問，由 macOS 原生對話框處理，Traceless 拿不到密碼。
-
-注意：ad-hoc 簽章每次重新建置（包含自動更新後）都會改變，macOS 會把新版當成不同的 App，**重新建置後需要再授權一次**。若要避免，可用固定的簽章身分（Apple Developer ID，或鑰匙圈中自建的程式碼簽署憑證）執行 `SIGN_IDENTITY="憑證名稱" ./bundle.sh`。
-
-## 授權條款
-
-MIT，見 `LICENSE`。
+[MIT](LICENSE)
