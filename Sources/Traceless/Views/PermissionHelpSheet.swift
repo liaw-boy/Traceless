@@ -24,7 +24,7 @@ public struct PermissionHelpSheet: View {
                 Text("1. 先把 Traceless 拖進「應用程式」資料夾（權限綁定在 App 所在位置）。")
                 Text("2. 按「開啟系統設定」，在「隱私權與安全性 › 完全取用磁碟」按 + 加入 Traceless，並打開開關。")
                 Text("3. 回到 Traceless，會自動重新檢查，不需要重新啟動。")
-                Text("Traceless 只會把檔案移到垃圾桶，不會讀取或上傳你的資料；整個程式不連網。")
+                Text("Traceless 只會把檔案移到垃圾桶，不會上傳你的資料；除了檢查更新，不會連網。")
                     .foregroundStyle(Palette.muted)
                     .padding(.top, 2)
             }
