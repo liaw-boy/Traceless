@@ -128,12 +128,12 @@ public actor Uninstaller {
                 continue
             }
 
-            // Already gone (e.g. removed together with its parent folder): nothing to do.
+            defer { stopAgentIfRemoved(item) }
+            // Already gone (e.g. removed together with its parent folder): nothing to move.
             guard Self.exists(item.url) else {
                 continue
             }
 
-            defer { stopAgentIfRemoved(item) }
             do {
                 // Tier 1: official Trash API (supports "Put Back" in Finder).
                 try fileManager.trashItem(at: item.url, resultingItemURL: nil)
@@ -243,10 +243,9 @@ public actor Uninstaller {
     static func uniqueTrashURL(
         for source: URL,
         in trashDir: URL,
-        reserved: Set<String> = [],
-        fileManager: FileManager = .default
+        reserved: Set<String> = []
     ) -> URL {
-        func taken(_ url: URL) -> Bool { reserved.contains(url.path) || fileManager.fileExists(atPath: url.path) }
+        func taken(_ url: URL) -> Bool { reserved.contains(url.path) || exists(url) }
         let name = source.lastPathComponent
         var candidate = trashDir.appendingPathComponent(name)
         guard taken(candidate) else { return candidate }

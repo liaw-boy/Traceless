@@ -36,7 +36,7 @@
 ## 功能
 
 - **應用程式**：列出這台 Mac 上的 App，可依「第三方／長期未開／系統」篩選（長期未開是超過 90 天），依容量、上次開啟時間、安裝修改時間、名稱排序。
-- **相關檔案**：依 bundle ID 與名稱比對 `~/Library` 與 `/Library` 下的偏好設定、Application Support、Caches、Containers、Group Containers、Application Scripts、Saved State、WebKit / Cookies、Logs、LaunchAgents / LaunchDaemons、PrivilegedHelperTools、虛擬音訊裝置驅動（HAL）。launchd 項目依擁有權判定（Label、AssociatedBundleIdentifiers、Program 路徑）。
+- **相關檔案**：依 bundle ID 與名稱比對 `~/Library` 與 `/Library` 下的偏好設定、Application Support、Caches、Containers、Group Containers、Application Scripts、Saved State、WebKit / Cookies、Logs、LaunchAgents / LaunchDaemons、PrivilegedHelperTools、虛擬音訊裝置驅動（HAL）。launchd 項目依擁有權判定（Label、AssociatedBundleIdentifiers、Program 路徑）；使用者資料夾中只有名稱相同的背景服務會列出，但不預先勾選。
 - **重置**：保留 App 本體，只清除你勾選的個人資料（家目錄內的設定、快取等），適合 App 出問題時重新開始。
 - **拖曳移除**：把 `.app` 拖進「拖曳移除」頁，或按「選擇 App…」分析。不在「應用程式」資料夾裡的 App 只能清除資料，本體要自己刪除。
 - **殘留檔案**：找出已刪除 App 留下的資料夾。預設全部不勾選，需自行確認。
@@ -47,7 +47,7 @@
 
 ## 安全設計
 
-- **只移到垃圾桶，不永久刪除。** 每個路徑都要先通過 `PathUtils.isSafeToDelete`：拒絕 `..`、控制字元、大小寫別名與指向受保護位置的 symlink 上層；個人資料夾、憑證、Apple 資料庫一律不碰；只允許已知的殘留位置與 Applications 資料夾內的 `.app`。
+- **只移到垃圾桶，不永久刪除。** 每個路徑都要先通過 `PathUtils.isSafeToDelete`：拒絕 `..`、控制字元、大小寫別名與指向受保護位置的 symlink 上層；個人資料夾、憑證、`Application Support` 中的 Apple 資料庫一律不碰；只允許已知的殘留位置與 Applications 資料夾內的 `.app`。
 - 系統 App 不能移除；Apple App 的資料（如備忘錄、郵件）不會預先勾選。
 - 移除 App 前會先請它正常結束（「先結束執行中的 App」，預設勾選），不會強制關閉；如果它還開著（例如有未儲存的文件），就停止移除並提示。已移除的 App 留下的背景程式例外：你按下結束後，約 2 秒沒有回應會強制結束。
 - 系統資料夾內的檔案需要管理者權限時，整批只詢問一次密碼，由 macOS 原生對話框處理，Traceless 拿不到密碼。路徑以 AppleScript `quoted form of` 傳遞，不會被 shell 解譯。

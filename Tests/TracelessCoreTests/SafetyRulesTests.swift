@@ -87,6 +87,22 @@ final class SafetyRulesTests: XCTestCase {
         XCTAssertFalse(ResidualScanner.launchAgentMatches("com.example.editorpro.plist", bundleId: "com.example.editor", appName: ""))
     }
 
+    /// An app with an ordinary name must not get another vendor's agent ticked just because the names match.
+    func testAgentMatchedOnlyByNameIsNotPreselected() async throws {
+        let appPath = "/Applications/Updater.app"
+        for (label, program) in [("com.example.updater.agent", "/usr/bin/true"),
+                                 ("org.sample.updater", appPath + "/Contents/MacOS/agent"),
+                                 ("com.othervendor.updater", "/usr/bin/true"),
+                                 ("com.othervendor.sync", "/usr/bin/true")] {
+            let plist: NSDictionary = ["Label": label, "ProgramArguments": [program]]
+            try plist.write(to: tempDir.appendingPathComponent(label + ".plist"))
+        }
+        let found = await ResidualScanner().userAgents(in: tempDir, bundleId: "com.example.updater", appName: "Updater", appPath: appPath)
+        let owned = Dictionary(uniqueKeysWithValues: found.map { ($0.url.lastPathComponent, $0.isOwned) })
+        XCTAssertEqual(owned, ["com.example.updater.agent.plist": true, "org.sample.updater.plist": true,
+                               "com.othervendor.updater.plist": false])
+    }
+
     func testReportFileMatching() {
         XCTAssertTrue(ResidualScanner.reportFileMatches("Code-2026-01-01-101010.ips", appName: "Code"))
         XCTAssertTrue(ResidualScanner.reportFileMatches("Code_2026-01-01.crash", appName: "Code"))
@@ -347,13 +363,18 @@ final class LaunchdUnloadTests: XCTestCase {
         let trash = root.appendingPathComponent("trash")
         try FileManager.default.createDirectory(at: trash, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
-        let moves = ["moved", "kept"].map { name -> (URL, URL, String?) in
+        var moves = ["moved", "kept"].map { name -> (URL, URL, String?) in
             let src = root.appendingPathComponent("\(name).plist")
             FileManager.default.createFile(atPath: src.path, contents: Data("x".utf8))
             return (src, trash.appendingPathComponent("\(name).plist"), "system/com.example.\(name)")
         }
         // A file with this name reached the Trash first: `mv -n` moves nothing.
         FileManager.default.createFile(atPath: moves[1].1.path, contents: Data("other".utf8))
+        // The same for a link whose target is gone: `-e` alone would call it moved.
+        let link = root.appendingPathComponent("link.plist"), taken = trash.appendingPathComponent("link.plist")
+        try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: "/nonexistent-target")
+        FileManager.default.createFile(atPath: taken.path, contents: Data("other".utf8))
+        moves.append((link, taken, "system/com.example.link"))
 
         let script = Uninstaller.privilegedMoveScript(moves)
         XCTAssertTrue(script.contains("/bin/launchctl bootout"))
@@ -392,6 +413,14 @@ final class LaunchdUnloadTests: XCTestCase {
         XCTAssertTrue(Uninstaller.exists(link))
         XCTAssertEqual(unlink(link.path), 0)
         XCTAssertFalse(Uninstaller.exists(link))
+    }
+
+    func testTrashNameTakenByADanglingLinkIsNotReused() throws {
+        let trash = FileManager.default.temporaryDirectory.appendingPathComponent("TracelessTrash-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: trash, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: trash) }
+        try FileManager.default.createSymbolicLink(atPath: trash.appendingPathComponent("a.plist").path, withDestinationPath: "/nonexistent-target")
+        XCTAssertEqual(Uninstaller.uniqueTrashURL(for: URL(fileURLWithPath: "/x/a.plist"), in: trash).lastPathComponent, "a 2.plist")
     }
 
     func testAgentsAreHandledBeforeTheirData() {

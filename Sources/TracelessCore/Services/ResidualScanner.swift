@@ -172,9 +172,9 @@ public actor ResidualScanner {
         // 10. LaunchAgents
         let userLaunchAgents = userLib.appendingPathComponent("LaunchAgents")
         if !bundleId.isEmpty || !appName.isEmpty {
-            scanMatchingFiles(in: userLaunchAgents, category: .launchAgents) { filename in
-                Self.launchAgentMatches(filename, bundleId: bundleId, appName: appName)
-            }.forEach { addItem(url: $0, category: .launchAgents) }
+            for agent in userAgents(in: userLaunchAgents, bundleId: bundleId, appName: appName, appPath: app.url.path) {
+                addItem(url: agent.url, category: .launchAgents, isSelected: agent.isOwned)
+            }
         }
 
         // 11. Application Scripts (sandboxed apps and their app groups)
@@ -348,6 +348,17 @@ public actor ResidualScanner {
         guard token.count >= 3 else { return false }
         let components = lower.replacingOccurrences(of: ".plist", with: "").split(separator: ".")
         return components.contains { $0.filter { $0.isLetter || $0.isNumber } == token }
+    }
+
+    /// Agents whose file name fits the app. `isOwned` is false when only the name fits: "Updater" also fits
+    /// another vendor's "com.other.updater.plist", so such an agent is listed but never pre-selected.
+    func userAgents(in directory: URL, bundleId: String, appName: String, appPath: String) -> [(url: URL, isOwned: Bool)] {
+        scanMatchingFiles(in: directory, category: .launchAgents) {
+            Self.launchAgentMatches($0, bundleId: bundleId, appName: appName)
+        }.map { url in
+            let plist = NSDictionary(contentsOf: url) as? [String: Any] ?? [:]
+            return (url, Self.launchdJobBelongs(plist: plist, filename: url.lastPathComponent, bundleId: bundleId, appPath: appPath))
+        }
     }
 
     private func scanMatchingFiles(
