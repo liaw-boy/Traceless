@@ -1,14 +1,32 @@
-# Traceless（無痕）
+<p align="center">
+  <img src="docs/images/icon.png" alt="Traceless 圖示" width="112">
+</p>
 
-移除 macOS 應用程式不留痕跡：除了 `.app` 本體，也一併找出它留在系統裡的偏好設定、快取、容器、驅動與背景服務。所有東西都只移到垃圾桶，清空前都拿得回來。
+<h1 align="center">Traceless（無痕）</h1>
 
-*Traceless removes Mac apps along with the drivers, background services and files they leave behind. Everything goes to the Trash. Requires macOS 14 or later. The interface is in Traditional Chinese.*
+<p align="center">
+  移除 macOS 應用程式時，連同它留在系統裡的設定、快取、驅動與背景服務一起找出來。<br>
+  所有東西都只移到垃圾桶，清空前都拿得回來。
+</p>
 
-<img src="docs/images/apps.png" alt="Traceless 的「應用程式」頁：左邊是 App 清單，右邊列出選取的 App 占用的空間與相關檔案，下方是「移至垃圾桶」按鈕" width="810">
+<p align="center">
+  <a href="https://github.com/liaw-boy/Traceless/releases/latest/download/Traceless.dmg"><b>下載 Traceless.dmg</b></a> ·
+  <a href="#安裝">安裝步驟</a> ·
+  <a href="#功能">功能</a> ·
+  <a href="#更新與回到舊版">更新與回到舊版</a> ·
+  <a href="README.en.md">English</a>
+</p>
 
-（畫面中的 App 與資料都是虛構的範例。）
+<p align="center">
+  <img src="docs/images/apps.png" alt="Traceless 的「應用程式」頁：左邊是 App 清單，右邊列出選取的 App 占用的空間與相關檔案，下方是「移至垃圾桶」按鈕" width="810">
+</p>
 
-需求：macOS 14 以上。
+<p align="center"><sub>畫面中的 App 與資料都是虛構的範例。</sub></p>
+
+## 需求
+
+- macOS 14 以上，Apple 晶片（M 系列）的 Mac。下載檔不含 Intel 版本。
+- 介面是繁體中文。
 
 ## 安裝
 
@@ -22,10 +40,6 @@
    xattr -dr com.apple.quarantine /Applications/Traceless.app
    ```
 3. 授權「完全取用磁碟」：「系統設定 › 隱私權與安全性 › 完全取用磁碟」按 + 加入 Traceless 並打開。沒有這個權限也能用，只是沙盒容器（`~/Library/Containers`）無法移除。
-
-之後的新版本可以在 App 內更新：會定期自動檢查，也可以按「Traceless › 檢查更新…」。
-
-> **更新後需要再授權一次「完全取用磁碟」。** ad-hoc 簽章每次重新建置都會改變，macOS 會把新版當成不同的 App。
 
 ## 快速開始
 
@@ -52,11 +66,31 @@
 - 移除 App 前會先請它正常結束（「先結束執行中的 App」，預設勾選），不會強制關閉；如果它還開著（例如有未儲存的文件），就停止移除並提示。已移除的 App 留下的背景程式例外：你按下結束後，約 2 秒沒有回應會強制結束。
 - 系統資料夾內的檔案需要管理者權限時，整批只詢問一次密碼，由 macOS 原生對話框處理，Traceless 拿不到密碼。路徑以 AppleScript `quoted form of` 傳遞，不會被 shell 解譯。
 
+## 更新與回到舊版
+
+新版本可以在 App 內更新：會定期自動檢查，也可以按「Traceless › 檢查更新…」。每一版改了什麼寫在 [`CHANGELOG.md`](CHANGELOG.md)。
+
+> **更新後需要再授權一次「完全取用磁碟」。** ad-hoc 簽章每次重新建置都會改變，macOS 會把新版當成不同的 App。
+
+想回到舊版：
+
+1. 結束 Traceless，到 [Releases](https://github.com/liaw-boy/Traceless/releases) 選舊版本，下載那一版的 `Traceless.dmg`。
+2. 拖進「應用程式」，選「取代」。
+3. 照[安裝](#安裝)的步驟 2、3 再允許開啟並授權一次。
+
+舊版仍會檢查更新並提醒你有新版；想留在舊版，在更新視窗選擇跳過該版本。
+
 ## 隱私與網路
 
 唯一的連網是向 GitHub 檢查與下載更新，不會傳送你的資料，也沒有任何分析或回報。更新清單與更新檔都要通過 EdDSA 簽章驗證才會安裝。
 
-## 開發
+## 已知限制
+
+- 沒有經過 Apple 公證，所以第一次開啟要手動允許，每次更新後也要重新授權「完全取用磁碟」。
+- 有些驅動與網路延伸 macOS 只允許在系統設定關閉，Traceless 只能帶你到那個位置。
+- 殘留檔案靠 bundle ID 與名稱比對，可能漏掉命名完全不同的檔案；移除前請看過清單。
+
+## 從原始碼建置
 
 ```bash
 swift build          # 開發版
@@ -67,7 +101,7 @@ swift test           # 單元測試
 
 想讓自行建置的版本在更新後保留「完全取用磁碟」授權，可用固定的簽章身分（Apple Developer ID，或鑰匙圈中自建的程式碼簽署憑證）執行 `SIGN_IDENTITY="憑證名稱" ./bundle.sh`。
 
-版本號在 `VERSION`，build 號由版本號推算（1.1.0 → 10100）。變更記錄見 [`CHANGELOG.md`](CHANGELOG.md)。
+版本號在 `VERSION`，build 號由版本號推算（1.1.0 → 10100）。
 
 ## 授權
 
